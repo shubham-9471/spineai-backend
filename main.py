@@ -30,24 +30,43 @@ model = None  # loaded in startup event
 @app.on_event("startup")
 async def load_model():
     global model
+
+    gdrive_id = os.environ.get("GDRIVE_FILE_ID", "")
+
+    if not os.path.exists(MODEL_PATH) and gdrive_id:
+        logger.info("Model not found locally. Downloading from Google Drive...")
+
+        import gdown
+
+        gdown.download(
+            f"https://drive.google.com/uc?id={gdrive_id}",
+            MODEL_PATH,
+            quiet=False
+        )
+
     logger.info(f"Loading model from {MODEL_PATH} on {device}...")
+
     try:
         model = UNet3D(c=32)
+
         if os.path.exists(MODEL_PATH):
             state_dict = torch.load(MODEL_PATH, map_location=device)
-            # Handle potential DataParallel wrapper "module." prefix
+
             if list(state_dict.keys())[0].startswith("module."):
                 state_dict = {k[7:]: v for k, v in state_dict.items()}
+
             model.load_state_dict(state_dict)
+
             logger.info("Model loaded successfully.")
+
         else:
-            logger.warning(f"Model file {MODEL_PATH} not found. Ensure it is provided before running inference.")
-        
+            logger.warning(f"Model file {MODEL_PATH} not found.")
+
         model.to(device)
         model.eval()
+
     except Exception as e:
         logger.error(f"Failed to load model: {e}")
-        # Not raising here to let the app start (so /health works), but /analyze will fail
 
 @app.get("/health")
 async def health():
