@@ -22,7 +22,7 @@ app.add_middleware(
 )
 
 MODEL_PATH    = os.environ.get("MODEL_PATH", "unet3d_model.onnx")
-GDRIVE_FILE_ID = os.environ.get("1ku-8SLZPZDLeGpDQFZuo3oYBi-eap4D", "")
+GDRIVE_FILE_ID = os.environ.get("GDRIVE_FILE_ID", "")
 session = None
 
 
