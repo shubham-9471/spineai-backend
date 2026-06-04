@@ -1,20 +1,19 @@
 import os
 import time
 import logging
+import numpy as np
+import onnxruntime as ort
+import cv2
+import base64
+import gdown
 from fastapi import FastAPI, File, UploadFile, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
-import torch
-
-from model import UNet3D
-from inference import preprocess_image, compute_risk, heatmap_to_base64
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
 
 app = FastAPI(title="SpineAI Backend")
 
-# CORS — allow frontend on localhost:5173 (Vite) and any deployed domain
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -22,115 +21,123 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Load model once at startup
-MODEL_PATH = os.environ.get("MODEL_PATH", "unet3d_model.pth")
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-model = None  # loaded in startup event
+MODEL_PATH    = os.environ.get("MODEL_PATH", "unet3d_model.onnx")
+GDRIVE_FILE_ID = os.environ.get("1ku-8SLZPZDLeGpDQFZuo3oYBi-eap4D", "")
+session = None
+
 
 @app.on_event("startup")
 async def load_model():
-    global model
+    global session
 
-    gdrive_id = os.environ.get("GDRIVE_FILE_ID", "")
-
-    if not os.path.exists(MODEL_PATH) and gdrive_id:
-        logger.info("Model not found locally. Downloading from Google Drive...")
-
-        import gdown
-
-        gdown.download(
-            f"https://drive.google.com/uc?id={gdrive_id}",
-            MODEL_PATH,
-            quiet=False
-        )
-
-    logger.info(f"Loading model from {MODEL_PATH} on {device}...")
+    if not os.path.exists(MODEL_PATH):
+        if GDRIVE_FILE_ID:
+            logger.info("Downloading ONNX model from Google Drive...")
+            try:
+                gdown.download(
+                    f"https://drive.google.com/uc?id={GDRIVE_FILE_ID}",
+                    MODEL_PATH,
+                    quiet=False
+                )
+                logger.info("Download complete.")
+            except Exception as e:
+                logger.error(f"Download failed: {e}")
+                return
+        else:
+            logger.error("No model file and no GDRIVE_FILE_ID set.")
+            return
 
     try:
-        model = UNet3D(c=32)
-
-        if os.path.exists(MODEL_PATH):
-            state_dict = torch.load(MODEL_PATH, map_location=device)
-
-            if list(state_dict.keys())[0].startswith("module."):
-                state_dict = {k[7:]: v for k, v in state_dict.items()}
-
-            model.load_state_dict(state_dict)
-
-            logger.info("Model loaded successfully.")
-
-        else:
-            logger.warning(f"Model file {MODEL_PATH} not found.")
-
-        model.to(device)
-        model.eval()
-
+        session = ort.InferenceSession(
+            MODEL_PATH,
+            providers=["CPUExecutionProvider"]
+        )
+        logger.info("ONNX model loaded successfully.")
     except Exception as e:
-        logger.error(f"Failed to load model: {e}")
+        logger.error(f"Failed to load ONNX model: {e}")
+
 
 @app.get("/health")
 async def health():
     return {
         "status": "ok",
-        "model_loaded": model is not None,
-        "device": str(device)
+        "model_loaded": session is not None,
+        "device": "cpu"
     }
+
 
 @app.post("/analyze")
 async def analyze(image: UploadFile = File(...)):
     start_time = time.time()
-    
+
     if not image.content_type.startswith("image/"):
         raise HTTPException(status_code=400, detail="Uploaded file must be an image.")
-    
-    # Check file size up to 20MB
-    MAX_FILE_SIZE = 20 * 1024 * 1024
+
     image_bytes = await image.read()
-    file_size = len(image_bytes)
-    if file_size > MAX_FILE_SIZE:
+    if len(image_bytes) > 20 * 1024 * 1024:
         raise HTTPException(status_code=400, detail="File size exceeds 20MB limit.")
-        
-    if model is None:
+
+    if session is None:
         raise HTTPException(status_code=500, detail="Model is not loaded on the server.")
 
     try:
-        # 1-3. Read, Resize, Normalize, Stack, Tensor
-        input_tensor = preprocess_image(image_bytes).to(device)
+        # ── Preprocess ────────────────────────────────────────────
+        nparr = np.frombuffer(image_bytes, np.uint8)
+        img = cv2.imdecode(nparr, cv2.IMREAD_GRAYSCALE)
+        if img is None:
+            raise HTTPException(status_code=400, detail="Could not decode image.")
 
-        # 4. Run model
-        with torch.no_grad():
-            output = model(input_tensor)
-            
-        # 5. Extract middle slice heatmap (index 3 out of 7)
-        # output shape: (1, 1, 7, 224, 224)
-        pred_slice = output[0, 0, 3, :, :].cpu().numpy()
-        
-        # Normalize heatmap: (hm - hm.min()) / (hm.max() - hm.min() + 1e-6)
-        hm_min = pred_slice.min()
-        hm_max = pred_slice.max()
-        heatmap_norm = (pred_slice - hm_min) / (hm_max - hm_min + 1e-6)
-        
-        confidence = float(heatmap_norm.max())
-        
-        # 6. compute_risk()
-        risk_score, prediction, confidence_status = compute_risk(heatmap_norm, confidence)
-        
-        # 7. heatmap_to_base64()
-        heatmap_image = heatmap_to_base64(heatmap_norm)
-        
-        inference_time = time.time() - start_time
-        
-        # Log request
-        logger.info(f"Analyzed {image.filename} ({file_size} bytes) in {inference_time:.3f}s - Risk: {risk_score}")
-        
-        # 8. Return JSON
+        img = cv2.resize(img, (224, 224)).astype(np.float32)
+        img = (img - img.mean()) / (img.std() + 1e-6)
+
+        # Stack 7 identical slices → shape (1, 1, 7, 224, 224)
+        stack  = np.stack([img] * 7)
+        tensor = stack[np.newaxis, np.newaxis, :, :, :].astype(np.float32)
+
+        # ── ONNX Inference ────────────────────────────────────────
+        outputs = session.run(["output"], {"input": tensor})
+        pred    = outputs[0][0, 0, 3, :, :]  # middle slice
+
+        # ── Normalize heatmap ─────────────────────────────────────
+        heatmap_norm = (pred - pred.min()) / (pred.max() - pred.min() + 1e-6)
+        confidence   = float(heatmap_norm.max())
+
+        # ── Risk score ────────────────────────────────────────────
+        hot_pixels   = (heatmap_norm > 0.5).sum()
+        spread       = hot_pixels / heatmap_norm.size
+
+        cy, cx       = np.unravel_index(heatmap_norm.argmax(), heatmap_norm.shape)
+        center_y     = heatmap_norm.shape[0] / 2
+        center_x     = heatmap_norm.shape[1] / 2
+        max_dist     = np.sqrt(center_x**2 + center_y**2)
+        eccentricity = np.sqrt((cy - center_y)**2 + (cx - center_x)**2) / max_dist
+
+        raw_risk     = (confidence * 0.5) + (eccentricity * 0.3) + (spread * 0.2)
+        risk_score   = round(float(np.clip(raw_risk * 100, 0.0, 100.0)), 1)
+
+        prediction        = "Injury" if risk_score >= 45 else "Normal"
+        confidence_status = "Verified" if confidence >= 0.6 else "Low Confidence"
+
+        # ── Heatmap → base64 PNG ──────────────────────────────────
+        hm_uint8  = (heatmap_norm * 255).astype(np.uint8)
+        hm_color  = cv2.applyColorMap(hm_uint8, cv2.COLORMAP_JET)
+        _, buffer = cv2.imencode(".png", hm_color)
+        heatmap_b64 = base64.b64encode(buffer).decode("utf-8")
+
+        logger.info(
+            f"Analyzed {image.filename} ({len(image_bytes)} bytes) "
+            f"in {time.time()-start_time:.3f}s — Risk: {risk_score}%"
+        )
+
         return {
-            "prediction": prediction,
-            "risk_score": risk_score,
+            "prediction":        prediction,
+            "risk_score":        risk_score,
             "confidence_status": confidence_status,
-            "heatmap_image": f"data:image/png;base64,{heatmap_image}"
+            "heatmap_image":     f"data:image/png;base64,{heatmap_b64}"
         }
-        
+
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Inference failed: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail="Internal server error during analysis.")
